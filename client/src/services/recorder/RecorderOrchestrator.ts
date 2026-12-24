@@ -1,5 +1,6 @@
 import * as bridge from '../bridge'
 import { matchRealEndpoint, startCapture, stopCapture, type ActiveMicrophoneInfo } from '../audio'
+import { migrateSelectedMicToNative } from '../nativeCapture'
 import { isVirtualLabel, rememberWorkingMic, resolveMicPlan, type CaptureEndpoint, type MicPlan } from '../micRouting'
 import { getProvider, MID_SESSION_DISCONNECT_ERROR, type TranscriptionProvider, type TranscriptionCallbacks, type FinalResult } from '../transcription'
 import { resolveAiPolicy, serverShouldPolish, type AiConfigSnapshot } from '../transcription/aiPolicy'
@@ -16,6 +17,7 @@ import {
   type VoiceIntent,
 } from '../voiceActions/settings'
 import { renderTranslatePrompt } from '../voiceActions/prompts'
+import { translateUsesServerAi } from '../voiceActions/translateRoute'
 import { languageName } from '../voiceActions/languages'
 import { askQuestion, describeAskSearchNote } from '../voiceActions/ask'
 import { isStreamingDisplayReady } from '@/lib/asrModels'
@@ -66,13 +68,13 @@ import { defaultRecordingSettings, type RecordingSettings } from './RecordingSet
 import { createDefaultUserStats } from '../personalization/defaults'
 import { resolvePromptRouting } from '../personalization/promptRouter'
 import {
-  getAppPromptRules,
+  getActiveAppPromptRules,
   getUserStats,
   recordSessionStats,
 } from '../personalization/store'
 import type { PromptResolution, UserStats } from '../personalization/types'
 import type { PTTEventPayload, RecorderState } from './types'
-import { HANDS_FREE_HOLD_MS, MAX_RECORDING_SEC, RECORDING_COUNTDOWN_SEC } from './types'
+import { CHORD_MISTOUCH_MS, HANDS_FREE_HOLD_MS, MAX_RECORDING_SEC, RECORDING_COUNTDOWN_SEC, TEXT_CONTEXT_TIMEOUT_MS } from './types'
 import {
   summarizeAppContext as _summarizeAppContext,
   buildStatsAppId as _buildStatsAppId,
@@ -89,6 +91,8 @@ import {
   describeTextContextForLog,
   normalizeContextSelectionEditPrompt,
   resolveContextAwareOutput,
+  keepSelectionEdges,
+  selectionIsUnreadable,
   usableTextContext,
   withContextAwareInstructions,
 } from '../contextAware'
@@ -238,6 +242,13 @@ export class RecorderOrchestrator {
    * 录音中按下去是停止，那一下松开不能再做任何事。每次松开都清掉。
    */
   private handsFreeHoldCandidate = false
+  /**
+   * 快捷键是 Ctrl + Win、录音中又按下了它：等松开才停。按着的时候又按了别的键
+   * （Ctrl+Win+方向键 切桌面）就不停。单键没有这个问题，照旧按下就停。
+   */
+  private chordStopPending = false
+  /** 还在启动时被判成误触：建好后直接丢掉，而不是停下来识别 */
+  private discardAfterStart = false
   /**
    * 「按住免提键也能说话」的一次性提示。独立的按住说话键 0.2.8 并入免提键、这个行为默认打开，
    * 老用户不知道按住会松手即停，所以第一次用免提键录完、文字插进去之后在悬浮窗说一次。
@@ -667,6 +678,7 @@ export class RecorderOrchestrator {
         return
       }
       addRuntimeEvent('info', 'ptt', 'event:hands_free accepted', this.getPTTEventContext(payload))
+      if (this.deferChordStop(payload)) return
       const wasIdle = this.state === 'idle'
       this.pttToggle(true)
       // pttToggle 在真正开始录音时同步把 handsFreeMode 置为 true；被冷却挡掉或状态不对时不会
@@ -674,6 +686,7 @@ export class RecorderOrchestrator {
     })
 
     bridge.onHandsFreeUp((payload) => this.handleHandsFreeUp(payload))
+    bridge.onHandsFreeInterrupted((payload) => this.handleHandsFreeInterrupted(payload))
 
     // 语音翻译 / 随便问：和免提一样，短按开始、再短按结束；设成单键时还能按住说、松开就停
     // （松开走 voice-action-up，和免提键共用 handleHandsFreeUp）。设了快捷键就是开启；
@@ -689,6 +702,7 @@ export class RecorderOrchestrator {
         return
       }
       addRuntimeEvent('info', 'ptt', `event:${intent} accepted`, this.getPTTEventContext(payload))
+      if (this.deferChordStop(payload)) return
       const wasIdle = this.state === 'idle'
       this.pttToggle(true, intent)
       this.handsFreeHoldCandidate = wasIdle && this.handsFreeMode
@@ -760,8 +774,8 @@ export class RecorderOrchestrator {
   }
 
   /** 录音开始时实时判定是否激活流式字幕气泡（读最新的开关/供应商/WorkspaceId，避免缓存过期）。
-   *  判据统一交给 isStreamingDisplayReady：doubao_v2 与 qwen_audio_stream 直接可用，
-   *  qwen_realtime 还要配 WorkspaceId；qwen3-asr-flash 等非流式模型不激活。 */
+   *  云 API 的判据统一交给 isStreamingDisplayReady：doubao_v2 与 qwen_audio_stream 直接可用，
+   *  qwen_realtime 还要配 WorkspaceId；qwen3-asr-flash 等非流式模型不激活。本地模式开了就激活。 */
   private async applyStreamingActive(): Promise<void> {
     try {
       const [streamOn, provider, workspaceId] = await Promise.all([
@@ -770,9 +784,12 @@ export class RecorderOrchestrator {
         getSetting('cloudAsr.qwen.workspaceId', ''),
       ])
       if (this.state !== 'recording') return
-      const active = Boolean(streamOn)
-        && this.provider.mode === 'cloud_api'
-        && isStreamingDisplayReady(String(provider || ''), String(workspaceId || ''))
+      // 本地模式的每个模型都能边说边出字（local_stream.rs 反复识别未定稿的那段），不看供应商
+      const active = Boolean(streamOn) && (
+        this.provider.mode === 'local'
+        || (this.provider.mode === 'cloud_api'
+          && isStreamingDisplayReady(String(provider || ''), String(workspaceId || '')))
+      )
       this.overlayService.setStreamingActive(active)
     } catch {
       /* ignore — 气泡占位是锦上添花，读取失败不影响录音 */
@@ -797,7 +814,8 @@ export class RecorderOrchestrator {
       noiseSuppression,
       handsFreeHoldTipShown,
     ] = await Promise.all([
-      getSetting('selectedMic', ''),
+      // macOS：老版本存的 WebKit deviceId 顺手换成 CoreAudio UID（其他平台原样读出）
+      migrateSelectedMicToNative(),
       getSetting('muteSystemAudioWhileRecording', false),
       getSetting('protectClipboard', true),
       getPromptPresets(),
@@ -806,7 +824,7 @@ export class RecorderOrchestrator {
       getSetting('aiMinDurationSec', 0),
       getSetting('contextAwareWritingEnabled', false),
       getSetting(CONTEXT_SELECTION_EDIT_PROMPT_SETTING_KEY, CONTEXT_SELECTION_EDIT_PROMPT),
-      getAppPromptRules(),
+      getActiveAppPromptRules(),
       getUserStats(),
       getSetting('streamingDisplayEnabled', false),
       getSetting('injectHotwordsToPrompt', false),
@@ -1064,7 +1082,7 @@ export class RecorderOrchestrator {
 
   private async cancelRecording(
     token: number,
-    options: { showCanceled?: boolean; reason?: 'user' | 'mic_muted_timeout' } = {},
+    options: { showCanceled?: boolean; reason?: 'user' | 'mic_muted_timeout' | 'system_shortcut' } = {},
   ) {
     const showCanceled = options.showCanceled ?? true
     const reason = options.reason ?? 'user'
@@ -1498,7 +1516,10 @@ export class RecorderOrchestrator {
         // 也不能挡在用户和结果之间。每种提示每次运行最多一次（serverAiAvailability.ts）。
         const serverAiToast = takeServerAiToast(runId === this.serverAiUnavailableRunId)
         this.serverAiUnavailableRunId = 0
-        if (serverAiToast && this.state === 'idle') {
+        if (this.run.micLost && this.state === 'idle') {
+          this.run.micLost = false
+          this.overlayService.showMicLostNotice()
+        } else if (serverAiToast && this.state === 'idle') {
           this.overlayService.showServerAiNotice(serverAiToast)
         } else if (this.holdTipPending && !this.holdTipShown && this.state === 'idle') {
           // 排在服务器 AI 提示后面：两条同时有时先说那条，这条留到下一次
@@ -1510,6 +1531,46 @@ export class RecorderOrchestrator {
         }
         return
       }
+    }
+  }
+
+  /** 读前台窗口和光标附近的文字，最多等 TEXT_CONTEXT_TIMEOUT_MS。 */
+  private async readRecordingContext(includeTextContext: boolean) {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        bridge.getRecordingContext(includeTextContext),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`timed out after ${TEXT_CONTEXT_TIMEOUT_MS}ms`)), TEXT_CONTEXT_TIMEOUT_MS)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * 录音开始时选中了文字：现在能不能把结果直接替换上去。不能就返回原因，结果改放到卡片上。
+   *
+   * 这一步会盖掉用户的原文，所以只要拿不准就不动：没读全、AI 没改成、选区里有图片、
+   * 或者说话这会儿用户已经点到别处去了（免提模式下很常见）。
+   */
+  private async selectionHoldReason(app: ActiveAppContext | null | undefined, editApplied: boolean): Promise<string | null> {
+    if (app?.selectionUnreadable) return 'selection_unreadable'
+    const selection = app?.textContext
+    if (!app || !selection?.selectedText) return null
+    if (!editApplied) return 'selection_failed'
+    if (selection.selectionHasObjects) return 'selection_has_objects'
+    try {
+      const now = (await this.readRecordingContext(true)).appContext as unknown as ActiveAppContext | null
+      // 切到了别的窗口时读不到原来那个，插入本来就是按原窗口送过去的，照旧
+      if (!now || now.hwnd !== app.hwnd) return null
+      if (now.textContextDiag?.result === 'empty') return 'selection_moved'
+      if (!now.textContext) return null
+      return usableTextContext(now.textContext)?.selectedText === selection.selectedText ? null : 'selection_moved'
+    } catch (error) {
+      addRuntimeEvent('warn', 'recorder', 'Could not re-check the selection before replacing it', { error: String(error) })
+      return null
     }
   }
 
@@ -1635,7 +1696,9 @@ export class RecorderOrchestrator {
     this.run.intent = intent
     this.activeFallbackToken = 0
     this.startRecordingLock = true
+    this.discardAfterStart = false
     this.run.pendingStopWhileStarting = false
+    this.run.micLost = false
     this.timedOutProcessingContext = null
     this.micLevel.resetMuteState()
 
@@ -1668,7 +1731,7 @@ export class RecorderOrchestrator {
     const contextAiOn = intent === 'ask' ? true : this.settings.aiEnabled
     const includeTextContext = contextFeatureOn && contextAiOn
     try {
-      const recordingContext = await bridge.getRecordingContext(includeTextContext)
+      const recordingContext = await this.readRecordingContext(includeTextContext)
       activeAppContext = recordingContext.appContext as unknown as ActiveAppContext
       this.run.cachedProbeResult = recordingContext.probe as unknown as ProbeResult
       addRuntimeEvent('info', 'recorder', 'Insertion probe cached at recording start', {
@@ -1679,7 +1742,8 @@ export class RecorderOrchestrator {
         process: this.run.cachedProbeResult.process,
         verdict: this.run.cachedProbeResult.verdict,
       })
-    } catch {
+    } catch (error) {
+      addRuntimeEvent('warn', 'recorder', 'Could not read the target window at recording start', { error: String(error) })
       activeAppContext = null
       this.run.cachedProbeResult = null
       recordingContextFailed = true
@@ -1695,6 +1759,7 @@ export class RecorderOrchestrator {
       usable: textContext,
     })
     if (activeAppContext) {
+      if (intent === 'dictate' && selectionIsUnreadable(activeAppContext.textContext)) activeAppContext.selectionUnreadable = true
       if (textContext) activeAppContext.textContext = textContext
       else delete activeAppContext.textContext
     }
@@ -1793,16 +1858,18 @@ export class RecorderOrchestrator {
 
     // 冻结本次的 AI 配置。理由是事后解释：用户录完之后改了设置（这次排查里他就把
     // 门槛从 60 改成了 0），这一条的原因也不能跟着变。
-    // 翻译一定要调 AI（不受 AI 整理开关和短语音门槛管：那两个是给润色定的），而且一定由
-    // 本机调用（selectionAiOverride → 路由判成 custom，服务器模式下服务端只做识别）。
+    // 翻译一定要调 AI（不受 AI 整理开关和短语音门槛管：那两个是给润色定的）。由服务器还是本机调用，
+    // 要等连上服务器、知道它有没有 AI 之后才定（translateUsesServerAi），见下面 Promise.all 之后。
     // 随便问的 AI 调用不走这条整理链路，识别这一段要的是原话，所以整理必须关掉。
     const runAiEnabled = intent === 'translate' ? true : intent === 'ask' ? false : this.settings.aiEnabled
-    const runAiMinDurationSec = intent === 'dictate' ? this.settings.aiMinDurationSec : 0
+    // 选中文字后说的是指令，「翻译成英文」一秒多就说完了，不能按「太短，不用整理」跳过
+    const runAiMinDurationSec = intent === 'dictate' && !textContext?.selectedText ? this.settings.aiMinDurationSec : 0
     this.run.currentAiConfig = {
       workMode: this.provider.mode,
       aiEnabled: runAiEnabled,
       aiMinDurationSec: runAiMinDurationSec,
       serverAiSource: getRuntimeServerAiSource(),
+      // 先按本机调用冻结：在知道服务器有没有 AI 之前就停止录音，也不会交给一个不做 AI 的服务器
       ...(intent === 'translate' && { selectionAiOverride: true }),
     }
     this.run.currentOperationId = `${runId}-${Date.now().toString(36)}`
@@ -1897,6 +1964,7 @@ export class RecorderOrchestrator {
           this.micLevel.onFrame(pcmFrame)
         },
         this.settings.noiseSuppression,
+        (reason) => this.handleMicLost(runId, reason),
       )
 
       // 先决定打开哪个麦克风（系统默认被换成虚拟声卡时改用真实麦克风，见 micRouting.ts），
@@ -1943,6 +2011,18 @@ export class RecorderOrchestrator {
       ])
       const { result: captureResult, plan: micPlan, endpoints: micEndpoints, selectedMicUnavailable } = captureTaskResult
       if (this.isRunCurrent(runId)) this.activeMic = this.describeActiveMic(captureResult, micEndpoints)
+      // 连接已经回了 ready，现在知道服务器有没有 AI。要在 resolveCaptureReady 之前改：
+      // 停止录音会等它，然后按冻结的配置判路由。
+      const translateOnServer = intent === 'translate' && this.run.currentAiConfig != null && translateUsesServerAi({
+        workMode: this.run.currentAiConfig.workMode,
+        serverAiSource: this.run.currentAiConfig.serverAiSource,
+        ownProfile: Boolean(selectionAiConfig),
+        serverLlm: getServerAiAvailability().serverLlm,
+      })
+      if (translateOnServer && this.run.currentAiConfig) {
+        const { selectionAiOverride: _drop, ...rest } = this.run.currentAiConfig
+        this.run.currentAiConfig = rest
+      }
       resolveCaptureReady!()
       if (!this.isRunCurrent(runId)) {
         await stopCapture().catch(() => { })
@@ -1953,10 +2033,14 @@ export class RecorderOrchestrator {
       // 服务器模式下才会让服务端只做识别。
       let startOpts: typeof promptOpts & { selectionAiConfig?: typeof selectionAiConfig } = promptOpts
       if (intent === 'translate') {
-        // 覆盖标记在冻结配置时已经带上；这里只补上选定的那份服务（null = 跟随当前 AI）
-        startOpts = { ...promptOpts, selectionAiConfig }
+        // 本机调用时覆盖标记在冻结配置时已经带上，这里补上选定的那份服务（null = 跟随当前 AI）；
+        // 交给服务器时上面已经去掉了覆盖标记，aiConfig 要换成去掉之后的那份
+        startOpts = translateOnServer
+          ? { ...promptOpts, aiConfig: this.run.currentAiConfig ?? undefined }
+          : { ...promptOpts, selectionAiConfig }
         addRuntimeEvent('info', 'ai', 'Translate run', {
           target: this.voiceActions.translate.targetLanguage,
+          route: translateOnServer ? 'server' : 'own',
           ownProfile: Boolean(selectionAiConfig),
           ...(selectionAiConfig && { provider: selectionAiConfig.provider, model: selectionAiConfig.model }),
         })
@@ -2050,6 +2134,12 @@ export class RecorderOrchestrator {
       // 系统静音跟着就绪提示音走，在 beginListening 里排
       armHandsFreeTimer()
 
+      if (this.discardAfterStart) {
+        this.discardAfterStart = false
+        void this.cancelRecording(runId, { showCanceled: false, reason: 'system_shortcut' })
+        return
+      }
+
       // Check if PTT up arrived while we were initializing
       if (this.run.pendingStopWhileStarting) {
         this.run.pendingStopWhileStarting = false
@@ -2088,6 +2178,17 @@ export class RecorderOrchestrator {
   }
 
 
+
+  /** 录音中途麦克风没了：立刻结束，已经录到的照常识别。继续录下去用户就是对着断掉的麦克风说话。 */
+  private handleMicLost(runId: number, reason: string) {
+    if (!this.isRunCurrent(runId)) return
+    addRuntimeEvent('warn', 'recorder', 'Microphone lost during recording; stopping', { runId, reason, state: this.state })
+    if (this.state !== 'recording' && !this.startRecordingLock) return
+    this.run.micLost = true
+    this.handsFreeMode = false
+    if (this.state === 'recording') void this.stopRecording()
+    else this.run.pendingStopWhileStarting = true
+  }
 
   private async stopRecording() {
     if (this.state !== 'recording') {
@@ -2151,7 +2252,8 @@ export class RecorderOrchestrator {
       addRuntimeEvent('info', 'recorder', 'Recording shorter than 0.5s; canceled provider and discarded audio')
       this.provider.cancel()
       this.finishRun(runId)
-      this.resetToIdle()
+      if (this.run.micLost) this.overlayService.showError(t('recorder.microphoneUnavailable'))
+      this.resetToIdle({ keepOverlay: this.run.micLost })
       if (this.provider.mode === 'server') this.ensureConnection()
       return
     }
@@ -2366,6 +2468,17 @@ export class RecorderOrchestrator {
     }
     this.lastToggleTime = now
 
+    // 还在启动（连服务、开麦克风）时再按一下：和松开按住说话键一样，记下来，建好后立刻停。
+    // 以前这一下当成「再开始一次」被锁挡掉，录音照样开始，连接慢时就是「再按也停不下来」（issue #106）
+    if (this.state === 'idle' && this.startRecordingLock) {
+      if (isHandsFree || !this.handsFreeMode) {
+        this.handsFreeMode = false
+        this.run.pendingStopWhileStarting = true
+        addRuntimeEvent('info', 'ptt', 'toggle -> stop deferred — startRecording in progress', { isHandsFree, intent })
+      }
+      return
+    }
+
     if (this.state === 'idle') {
       if (isHandsFree) {
         this.handsFreeMode = true
@@ -2410,6 +2523,12 @@ export class RecorderOrchestrator {
    * 松开事件漏了（钩子被摘，见 pitfalls 35）也不出事：录音照旧继续，像短按一样再按一下就停。
    */
   private handleHandsFreeUp(payload: { heldMs?: number; vk?: number; source?: string }) {
+    if (this.chordStopPending) {
+      this.chordStopPending = false
+      // 按着的时候录音可能已经自己结束了，这时再切换会变成重新开始
+      if (this.state === 'recording' || this.startRecordingLock) this.pttToggle(true)
+      return
+    }
     const candidate = this.handsFreeHoldCandidate
     this.handsFreeHoldCandidate = false
     if (!candidate) return
@@ -2437,6 +2556,33 @@ export class RecorderOrchestrator {
       return
     }
     addRuntimeEvent('info', 'ptt', 'hands_free hold release ignored', { heldMs, ignoreReason: 'state_not_recording', recorderState: this.state })
+  }
+
+  /** 用 Ctrl + Win 触发、而录音正在进行：等松开再停（见 chordStopPending）。返回 true 表示这一下先不处理。 */
+  private deferChordStop(payload: unknown): boolean {
+    const isChord = (payload as { chord?: boolean } | undefined)?.chord === true
+    this.chordStopPending = isChord && (this.state === 'recording' || this.startRecordingLock)
+    if (this.chordStopPending) this.handsFreeHoldCandidate = false
+    return this.chordStopPending
+  }
+
+  /** Ctrl + Win 按着时又按了别的键。Rust 每次按下最多报一次，松开事件照常会来。 */
+  private handleHandsFreeInterrupted(payload: { heldMs?: number }) {
+    const heldMs = typeof payload.heldMs === 'number' ? payload.heldMs : 0
+    if (this.chordStopPending) {
+      this.chordStopPending = false
+      addRuntimeEvent('info', 'ptt', 'hands_free chord used by a system shortcut; keep recording', { heldMs })
+      return
+    }
+    if (!this.handsFreeHoldCandidate || !this.handsFreeMode || heldMs > CHORD_MISTOUCH_MS) return
+    this.handsFreeHoldCandidate = false
+    this.handsFreeMode = false
+    addRuntimeEvent('info', 'ptt', 'hands_free chord used by a system shortcut; discard recording', { heldMs, recorderState: this.state })
+    if (this.state === 'recording') {
+      void this.cancelRecording(this.activeRunId, { showCanceled: false, reason: 'system_shortcut' })
+    } else if (this.startRecordingLock) {
+      this.discardAfterStart = true
+    }
   }
 
   private getPTTEventContext(payload?: unknown) {
@@ -2570,8 +2716,7 @@ export class RecorderOrchestrator {
     // llmText === asrText 说明这段没经过 AI 整理（极速模式，或后端未跑 LLM 直接回 asrText）。
     // 此时文本仍是纯 ASR，「格式规范」由我们兜底；AI 整理过的文本则把格式交给 AI，只做文本替换。
     // New clients may talk to an older server that does not understand text_context. In that case
-    // contextApplied is absent: paste the original selection back unchanged instead of replacing it
-    // with a spoken edit command.
+    // contextApplied is absent, and the selection is left alone (see selectionHoldReason below).
     const { baseText, rawAsr, selectedEditWasApplied } = resolveContextAwareOutput({
       asrText: result.asrText,
       llmText: result.llmText,
@@ -2580,9 +2725,13 @@ export class RecorderOrchestrator {
     })
     let textToPaste: string
     try {
-      textToPaste = selectedEditWasApplied
-        ? await applyTextTransforms(baseText, { rawAsr })
-        : baseText
+      const editedSelection = context.appContext?.textContext?.selectedText || ''
+      // 改好的选区不再过文本替换和简繁转换：那是给识别结果纠错用的，在这里会改到用户没提的部分，
+      // 「改成繁体」也会被「统一成简体」转回去。
+      textToPaste = editedSelection && selectedEditWasApplied && !rawAsr
+        ? baseText
+        : await applyTextTransforms(baseText, { rawAsr })
+      if (editedSelection && selectedEditWasApplied) textToPaste = keepSelectionEdges(textToPaste, editedSelection)
     } catch (error) {
       if (!this.isRunCurrent(runId)) return
       addRuntimeEvent('warn', 'recorder', 'Text post-processing failed', { error: String(error), runId })
@@ -2706,6 +2855,14 @@ export class RecorderOrchestrator {
         result.aiReason === 'config_incomplete' ? 'translate_no_ai' : 'translate_failed',
         runId,
       )
+      return
+    }
+
+    const holdReason = await this.selectionHoldReason(appContext, selectedEditWasApplied)
+    if (!this.isRunCurrent(runId)) return
+    if (holdReason) {
+      addRuntimeEvent('warn', 'recorder', 'Selection left untouched; showing the result card', { runId, holdReason })
+      this.showFallbackAndReset(textToPaste, holdReason, runId)
       return
     }
 
